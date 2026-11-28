@@ -14,7 +14,7 @@ const ORT_RUNTIME_FILES = [
 
 export default defineConfig(() => {
   return {
-    base: '/FormAi/',
+    base: '/formaiii/',
     worker: {
       format: 'es',
     },
