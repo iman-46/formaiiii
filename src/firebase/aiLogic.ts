@@ -8,7 +8,11 @@ import {
   type GenerativeModel,
   type Part,
 } from 'firebase/ai';
-import { firebaseApp, typedFirebaseConfig } from './config';
+import {
+  assertFirebaseConfigured,
+  firebaseApp,
+  typedFirebaseConfig,
+} from './config';
 import {
   ensureAppCheckInitialized,
   ensureValidAppCheckToken,
@@ -19,10 +23,11 @@ import type { DeviceModelState, HybridInferenceMode } from '../types';
 let aiInstance: AI | null = null;
 
 /**
- * Returns the singleton Firebase AI Logic instance, guaranteeing App Check is
- * initialized before getAI() captures the app-check-internal provider.
+ * Returns the singleton Firebase AI Logic instance, guaranteeing Firebase config
+ * is valid and App Check is initialized before getAI() captures the app-check provider.
  */
 function getAiInstance(): AI {
+  assertFirebaseConfigured();
   ensureAppCheckInitialized();
   if (!aiInstance) {
     aiInstance = getAI(firebaseApp, {
@@ -34,17 +39,10 @@ function getAiInstance(): AI {
 
 async function ensureCloudAppCheckReady(mode: HybridInferenceMode): Promise<void> {
   if (mode === 'only_on_device') return;
-  const instance = ensureAppCheckInitialized();
-  if (!instance) {
-    const state = getAppCheckState();
-    throw new Error(
-      state.error ||
-        `Firebase App Check is not configured. Set VITE_FIREBASE_APPCHECK_SITE_KEY to a valid reCAPTCHA Enterprise site key for project ${typedFirebaseConfig.projectId}.`
-    );
-  }
+  assertFirebaseConfigured();
 
-  // In prefer_on_device when on-device Prompt API is present and browser is offline,
-  // allow local on-device execution without requiring network App Check exchange.
+  // In prefer_on_device when Chrome's on-device Prompt API is present and browser is offline,
+  // allow local on-device execution without requiring a network App Check exchange.
   if (mode === 'prefer_on_device') {
     const cap = detectBrowserOnDeviceCapability();
     const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -53,18 +51,49 @@ async function ensureCloudAppCheckReady(mode: HybridInferenceMode): Promise<void
     }
   }
 
+  const instance = ensureAppCheckInitialized();
+  if (!instance) {
+    const state = getAppCheckState();
+    throw new Error(
+      state.error ||
+        `Firebase App Check is not configured. Set VITE_FIREBASE_APPCHECK_SITE_KEY (production) or register your debug token (dev/preview) for project ${typedFirebaseConfig.projectId}.`
+    );
+  }
+
   await ensureValidAppCheckToken(false);
 }
 
 function enrichAiError(error: unknown): Error {
   const rawMessage = error instanceof Error ? error.message : String(error);
-  if (/app\s*check/i.test(rawMessage) || /\b401\b/.test(rawMessage) || rawMessage.includes('AI/fetch-error')) {
+  const projectLabel = typedFirebaseConfig.projectId || 'your Firebase project';
+
+  if (/\b403\b/.test(rawMessage) || /PERMISSION_DENIED/i.test(rawMessage)) {
+    const state = getAppCheckState();
+    const stateNote = state.error ? ` App Check diagnostic: ${state.error}` : '';
+    const guidance = state.debugEnabled
+      ? `Confirm your browser's App Check debug token is registered in Firebase Console -> App Check -> Apps -> Manage debug tokens AND that Firebase AI Logic (Gemini Developer API) is enabled for project ${projectLabel}.`
+      : `Confirm Firebase AI Logic (Gemini Developer API) is enabled and your App Check provider is registered for Web App ${typedFirebaseConfig.appId} in project ${projectLabel}.`;
+    return new Error(`${rawMessage}${stateNote} — ${guidance}`);
+  }
+
+  if (
+    /app\s*check/i.test(rawMessage) ||
+    /\b401\b/.test(rawMessage) ||
+    rawMessage.includes('AI/fetch-error')
+  ) {
     const state = getAppCheckState();
     const stateNote = state.error ? ` App Check diagnostic: ${state.error}` : '';
     return new Error(
-      `${rawMessage}${stateNote} — Confirm VITE_FIREBASE_APPCHECK_SITE_KEY (or recaptchaSiteKey in firebase-applet-config.json) matches the reCAPTCHA Enterprise (Fraud Defense) key registered for Web App ${typedFirebaseConfig.appId} in project ${typedFirebaseConfig.projectId}.`
+      `${rawMessage}${stateNote} — Confirm Firebase AI Logic and App Check are configured for Web App ${typedFirebaseConfig.appId} in project ${projectLabel}.`
     );
   }
+
+  if (/API_KEY_INVALID|invalid api key/i.test(rawMessage)) {
+    return new Error(
+      `Firebase AI Logic rejected the API key for project ${projectLabel}. Verify VITE_FIREBASE_API_KEY in your environment configuration.`
+    );
+  }
+
   return error instanceof Error ? error : new Error(rawMessage);
 }
 

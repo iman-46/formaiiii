@@ -77,7 +77,45 @@ type WorkerEventPayload =
       latencyMs: number;
     }
   | { type: 'dispose_result'; requestId: string }
-  | { type: 'error'; requestId: string; error: string };
+  | {
+      type: 'error';
+      requestId: string;
+      error: string;
+      stack?: string;
+      stage?: string;
+      backend?: OfflineModelBackend;
+      aborted?: boolean;
+    };
+
+export class LocalAiError extends Error {
+  stage: string;
+  backend: OfflineModelBackend;
+  workerStack?: string;
+  aborted: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      stage?: string;
+      backend?: OfflineModelBackend;
+      workerStack?: string;
+      aborted?: boolean;
+    } = {}
+  ) {
+    super(message);
+    this.name = options.aborted ? 'AbortError' : 'LocalAiError';
+    this.stage = options.stage || 'unknown';
+    this.backend = options.backend || 'none';
+    this.workerStack = options.workerStack;
+    this.aborted = Boolean(options.aborted);
+  }
+}
+
+export function isLocalAiAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof LocalAiError && err.aborted) return true;
+  return (err as { name?: string }).name === 'AbortError';
+}
 
 const DEFAULT_STORAGE: StorageEstimateInfo = {
   supported: false,
@@ -127,25 +165,63 @@ export function subscribeOfflineModelState(
 }
 
 let workerInstance: Worker | null = null;
+let runtimePreferredBackend: 'auto' | 'webgpu' | 'wasm' = 'auto';
+
 const pendingRequests = new Map<
   string,
   {
     resolve: (msg: WorkerEventPayload) => void;
     reject: (err: Error) => void;
     onToken?: (accumulated: string) => void;
+    cleanup?: () => void;
   }
 >();
 
-function getWorker(): Worker {
-  if (typeof Worker === 'undefined') {
-    throw new Error('Web Workers are not supported in this browser.');
+function terminateAndResetWorker(stage: string, errObj?: Error): void {
+  const existing = workerInstance;
+  workerInstance = null;
+
+  if (existing) {
+    try {
+      existing.terminate();
+    } catch (termErr) {
+      console.error(`[FormWise LocalAI] Failed to terminate worker at stage="${stage}"`, termErr);
+    }
   }
-  if (!workerInstance) {
-    workerInstance = new Worker(new URL('../workers/localAi.worker.ts', import.meta.url), {
-      type: 'module',
+
+  const rejection =
+    errObj ||
+    new LocalAiError('Offline AI worker was reset.', {
+      stage,
+      backend: currentState.backend,
     });
 
-    workerInstance.addEventListener('message', (event: MessageEvent<WorkerEventPayload>) => {
+  const entries = Array.from(pendingRequests.values());
+  pendingRequests.clear();
+  for (const pending of entries) {
+    pending.cleanup?.();
+    pending.reject(rejection);
+  }
+
+  emitState({
+    loadedInMemory: false,
+    generationProgressText: undefined,
+  });
+}
+
+function getWorker(): Worker {
+  if (typeof Worker === 'undefined') {
+    throw new LocalAiError('Web Workers are not supported in this browser.', {
+      stage: 'worker_init',
+    });
+  }
+  if (!workerInstance) {
+    const worker = new Worker(new URL('../workers/localAi.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    workerInstance = worker;
+
+    worker.addEventListener('message', (event: MessageEvent<WorkerEventPayload>) => {
       const msg = event.data;
       if (!msg || !('requestId' in msg)) return;
 
@@ -174,20 +250,62 @@ function getWorker(): Worker {
       const pending = pendingRequests.get(msg.requestId);
       if (!pending) return;
       pendingRequests.delete(msg.requestId);
+      pending.cleanup?.();
 
       if (msg.type === 'error') {
-        pending.reject(new Error(msg.error));
+        const localErr = new LocalAiError(msg.error, {
+          stage: msg.stage || 'worker_request',
+          backend: msg.backend || currentState.backend,
+          workerStack: msg.stack,
+          aborted: msg.aborted,
+        });
+        if (!localErr.aborted) {
+          console.error(
+            `[FormWise LocalAI] Worker returned error at stage="${localErr.stage}" backend="${localErr.backend}": ${localErr.message}`,
+            {
+              stage: localErr.stage,
+              backend: localErr.backend,
+              workerStack: localErr.workerStack,
+              stack: localErr.stack,
+            }
+          );
+        }
+        pending.reject(localErr);
       } else {
         pending.resolve(msg);
       }
     });
 
-    workerInstance.addEventListener('error', (err) => {
-      const errorObj = new Error(err.message || 'Offline AI worker crashed.');
-      for (const [, pending] of pendingRequests) {
-        pending.reject(errorObj);
+    worker.addEventListener('error', (err) => {
+      const message = err.message || 'Offline AI worker encountered a fatal runtime error.';
+      if (currentState.backend === 'webgpu') {
+        runtimePreferredBackend = 'wasm';
       }
-      pendingRequests.clear();
+      const errorObj = new LocalAiError(message, {
+        stage: 'worker_runtime_error',
+        backend: currentState.backend,
+        workerStack: `${err.filename || 'localAi.worker.ts'}:${err.lineno || 0}:${err.colno || 0}`,
+      });
+      console.error(
+        `[FormWise LocalAI] Fatal worker error at stage="worker_runtime_error" backend="${currentState.backend}": ${message}`,
+        {
+          filename: err.filename,
+          lineno: err.lineno,
+          colno: err.colno,
+          error: err.error,
+          stack: err.error instanceof Error ? err.error.stack : errorObj.stack,
+        }
+      );
+      terminateAndResetWorker('worker_runtime_error', errorObj);
+    });
+
+    worker.addEventListener('messageerror', () => {
+      const errorObj = new LocalAiError('Failed to deserialize message from Offline AI worker.', {
+        stage: 'worker_message_error',
+        backend: currentState.backend,
+      });
+      console.error('[FormWise LocalAI] Worker messageerror', errorObj);
+      terminateAndResetWorker('worker_message_error', errorObj);
     });
   }
   return workerInstance;
@@ -195,17 +313,97 @@ function getWorker(): Worker {
 
 function sendWorkerRequest<T extends WorkerEventPayload>(
   payload: Record<string, unknown>,
-  onToken?: (accumulated: string) => void
+  options?: {
+    onToken?: (accumulated: string) => void;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
 ): Promise<T> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(
+      new LocalAiError('Local AI request was cancelled.', {
+        stage: String(payload.type || 'request'),
+        backend: currentState.backend,
+        aborted: true,
+      })
+    );
+  }
+
   const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const worker = getWorker();
+
   return new Promise<T>((resolve, reject) => {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (!pendingRequests.has(requestId)) return;
+      pendingRequests.delete(requestId);
+      cleanup();
+      try {
+        worker.postMessage({ type: 'abort', requestId });
+      } catch {
+        // Ignore postMessage failure if worker was already terminated
+      }
+      reject(
+        new LocalAiError('Local AI request was cancelled.', {
+          stage: `${String(payload.type || 'request')}:aborted`,
+          backend: currentState.backend,
+          aborted: true,
+        })
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (options?.timeoutMs && options.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        if (!pendingRequests.has(requestId)) return;
+        pendingRequests.delete(requestId);
+        cleanup();
+        reject(
+          new LocalAiError(`Offline AI worker timed out during ${String(payload.type || 'request')}.`, {
+            stage: `${String(payload.type || 'request')}:timeout`,
+            backend: currentState.backend,
+          })
+        );
+      }, options.timeoutMs);
+    }
+
     pendingRequests.set(requestId, {
       resolve: resolve as (msg: WorkerEventPayload) => void,
       reject,
-      onToken,
+      onToken: options?.onToken,
+      cleanup,
     });
-    worker.postMessage({ ...payload, requestId });
+
+    try {
+      worker.postMessage({ ...payload, requestId });
+    } catch (postErr) {
+      pendingRequests.delete(requestId);
+      cleanup();
+      reject(
+        new LocalAiError(
+          postErr instanceof Error ? postErr.message : 'Unable to send request to Offline AI worker.',
+          {
+            stage: `${String(payload.type || 'request')}:post_message`,
+            backend: currentState.backend,
+          }
+        )
+      );
+    }
   });
 }
 
@@ -266,6 +464,10 @@ export async function refreshOfflineModelStatus(): Promise<OfflineModelState> {
             : probe.wasmSupported
               ? 'wasm'
               : 'none';
+
+    if (manifest?.backend === 'wasm') {
+      runtimePreferredBackend = 'wasm';
+    }
 
     return emitState({
       status: isDownloading
@@ -352,6 +554,12 @@ export async function downloadAndVerifyOfflineModel(
       );
     }
 
+    if (preferredBackend === 'wasm' || loadRes.backend === 'wasm') {
+      runtimePreferredBackend = 'wasm';
+    } else if (preferredBackend === 'auto') {
+      runtimePreferredBackend = 'auto';
+    }
+
     const downloadedAt = new Date().toISOString();
     await localDocumentStore.saveOfflineModelManifest({
       modelId: OFFLINE_MODEL_ID,
@@ -397,12 +605,20 @@ export async function downloadAndVerifyOfflineModel(
 export async function unloadOfflineModelMemory(): Promise<void> {
   if (workerInstance) {
     try {
-      await sendWorkerRequest<Extract<WorkerEventPayload, { type: 'dispose_result' }>>({
-        type: 'dispose',
-      });
-    } catch {
-      workerInstance.terminate();
-      workerInstance = null;
+      await sendWorkerRequest<Extract<WorkerEventPayload, { type: 'dispose_result' }>>(
+        { type: 'dispose' },
+        { timeoutMs: 5000 }
+      );
+    } catch (err) {
+      console.error('[FormWise LocalAI] Safe worker unload fallback triggered:', err);
+      terminateAndResetWorker(
+        'unload_fallback',
+        new LocalAiError('Offline AI memory was released.', {
+          stage: 'unload',
+          backend: currentState.backend,
+          aborted: true,
+        })
+      );
     }
   }
   emitState({
@@ -467,8 +683,21 @@ async function runLocalChatCompletion(params: {
   temperature?: number;
   statusLabel?: string;
   onToken?: (accumulated: string) => void;
+  signal?: AbortSignal;
+  stage?: string;
+  skipReadyCheck?: boolean;
 }): Promise<{ text: string; backend: 'webgpu' | 'wasm'; latencyMs: number }> {
-  await ensureOfflineModelVerifiedReady();
+  if (!params.skipReadyCheck) {
+    await ensureOfflineModelVerifiedReady();
+  }
+  if (params.signal?.aborted) {
+    throw new LocalAiError('Local AI request was cancelled.', {
+      stage: params.stage || 'generate',
+      backend: currentState.backend,
+      aborted: true,
+    });
+  }
+
   const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
   emitState({
@@ -487,11 +716,19 @@ async function runLocalChatCompletion(params: {
         messages: params.messages,
         maxNewTokens: params.maxNewTokens ?? 480,
         temperature: params.temperature ?? 0.15,
+        preferredBackend: runtimePreferredBackend,
       },
-      (accumulated) => {
-        params.onToken?.(accumulated);
+      {
+        onToken: (accumulated) => {
+          params.onToken?.(accumulated);
+        },
+        signal: params.signal,
       }
     );
+
+    if (res.backend === 'wasm' && currentState.backend === 'webgpu') {
+      runtimePreferredBackend = 'wasm';
+    }
 
     emitState({
       backend: res.backend,
@@ -506,6 +743,12 @@ async function runLocalChatCompletion(params: {
     };
   } catch (err) {
     emitState({ generationProgressText: undefined });
+    if (!isLocalAiAbortError(err)) {
+      console.error(
+        `[FormWise LocalAI] Completion failed at stage="${params.stage || 'chat_completion'}"`,
+        err
+      );
+    }
     throw err;
   }
 }
@@ -515,16 +758,25 @@ export async function runLocalSimplification(params: {
   level: SimplificationLevel;
   language: SupportedLanguage;
   onProgress?: (label: string) => void;
+  signal?: AbortSignal;
 }): Promise<{
   summary: string;
   clauses: SimplifiedClause[];
   backend: 'webgpu' | 'wasm';
   latencyMs: number;
+  failedSections?: number[];
 }> {
   const started = performance.now();
-  const segments = splitTextForSimplification(params.documentText, 1400).slice(0, 5);
+  await ensureOfflineModelVerifiedReady();
+
+  const segments = splitTextForSimplification(params.documentText, 1400)
+    .filter((s) => s.content.trim().length > 0)
+    .slice(0, 5);
   if (segments.length === 0) {
-    throw new Error('No readable text found in document to simplify.');
+    throw new LocalAiError('No readable text found in document to simplify.', {
+      stage: 'simplify:split_sections',
+      backend: currentState.backend,
+    });
   }
 
   const levelInstruction =
@@ -540,33 +792,117 @@ export async function runLocalSimplification(params: {
       : `Write explanations in ${params.language}, keeping official names, dates, numbers, and fees exact.`;
 
   const clauses: SimplifiedClause[] = [];
+  const failedSections: number[] = [];
+  let succeededCount = 0;
+  let lastSectionError: unknown = null;
   let lastBackend: 'webgpu' | 'wasm' = currentState.backend === 'webgpu' ? 'webgpu' : 'wasm';
 
+  const buildSectionMessages = (seg: { heading: string; content: string }) => [
+    {
+      role: 'system' as const,
+      content:
+        'You are FormWise Local AI. Rewrite the provided document passage clearly. ' +
+        `${levelInstruction} ${langInstruction} ` +
+        'Explain difficult terms, use bullet points for multi-part rules, preserve EVERY name, date, fee, amount, deadline, and legal condition verbatim, and NEVER invent missing facts. ' +
+        'Reply ONLY with JSON: {"simplified":"...","whyItMatters":"...","actionToTake":"..."}',
+    },
+    {
+      role: 'user' as const,
+      content: `Section: ${seg.heading}\n\nPASSAGE:\n${seg.content}`,
+    },
+  ];
+
   for (let i = 0; i < segments.length; i++) {
+    if (params.signal?.aborted) {
+      throw new LocalAiError('Offline simplification was cancelled.', {
+        stage: `simplify:section_${i + 1}_of_${segments.length}`,
+        backend: lastBackend,
+        aborted: true,
+      });
+    }
+
     const seg = segments[i];
+    const sectionStage = `simplify:section_${i + 1}_of_${segments.length}`;
     const progressMsg = `Simplifying locally on device (section ${i + 1} of ${segments.length})...`;
     params.onProgress?.(progressMsg);
 
-    const res = await runLocalChatCompletion({
-      statusLabel: progressMsg,
-      maxNewTokens: 420,
-      temperature: 0.1,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You are FormWise Local AI. Rewrite the provided document passage clearly. ' +
-            `${levelInstruction} ${langInstruction} ` +
-            'Explain difficult terms, use bullet points for multi-part rules, preserve EVERY name, date, fee, amount, deadline, and legal condition verbatim, and NEVER invent missing facts. ' +
-            'Reply ONLY with JSON: {"simplified":"...","whyItMatters":"...","actionToTake":"..."}',
-        },
-        {
-          role: 'user',
-          content: `Section: ${seg.heading}\n\nPASSAGE:\n${seg.content}`,
-        },
-      ],
-    });
+    let res: { text: string; backend: 'webgpu' | 'wasm'; latencyMs: number } | null = null;
 
+    try {
+      res = await runLocalChatCompletion({
+        statusLabel: progressMsg,
+        maxNewTokens: 420,
+        temperature: 0.1,
+        signal: params.signal,
+        stage: sectionStage,
+        skipReadyCheck: true,
+        messages: buildSectionMessages(seg),
+      });
+    } catch (firstErr) {
+      if (isLocalAiAbortError(firstErr)) {
+        throw firstErr;
+      }
+
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      console.error(
+        `[FormWise LocalAI] Section ${i + 1}/${segments.length} failed on first attempt (${sectionStage}): ${firstMsg}`,
+        {
+          stage: sectionStage,
+          sectionHeading: seg.heading,
+          error: firstErr,
+          stack: firstErr instanceof Error ? firstErr.stack : undefined,
+        }
+      );
+
+      // Do not retry if the offline model cache itself is missing
+      if (/offline mode:\s*remote fetch blocked|not downloaded yet/i.test(firstMsg)) {
+        throw firstErr;
+      }
+
+      // Retry this section once without tearing down the loaded model for other sections
+      try {
+        const retryMsg = `Retrying section ${i + 1} of ${segments.length} locally on device...`;
+        params.onProgress?.(retryMsg);
+        res = await runLocalChatCompletion({
+          statusLabel: retryMsg,
+          maxNewTokens: 320,
+          temperature: 0.1,
+          signal: params.signal,
+          stage: `${sectionStage}:retry`,
+          skipReadyCheck: true,
+          messages: buildSectionMessages(seg),
+        });
+      } catch (retryErr) {
+        if (isLocalAiAbortError(retryErr)) {
+          throw retryErr;
+        }
+        lastSectionError = retryErr;
+        failedSections.push(i + 1);
+        console.error(
+          `[FormWise LocalAI] Section ${i + 1}/${segments.length} failed after retry (${sectionStage}:retry); continuing remaining sections without destroying local model.`,
+          {
+            stage: `${sectionStage}:retry`,
+            sectionHeading: seg.heading,
+            error: retryErr,
+            stack: retryErr instanceof Error ? retryErr.stack : undefined,
+          }
+        );
+        clauses.push({
+          sectionReference: seg.heading,
+          originalClause:
+            seg.content.length > 360 ? `${seg.content.slice(0, 357).trim()}...` : seg.content,
+          simplifiedExplanation:
+            'This section could not be simplified locally on this attempt. Click Retry to process it again, or review the original wording alongside.',
+          whyItMatters: 'Other sections completed normally while isolating this section error.',
+          whatUserShouldDo:
+            'Review the original clause on the left or click Retry to re-run local simplification.',
+        });
+        continue;
+      }
+    }
+
+    if (!res) continue;
+    succeededCount += 1;
     lastBackend = res.backend;
     const parsed = parseJsonFromModelText<{
       simplified?: string;
@@ -593,50 +929,85 @@ export async function runLocalSimplification(params: {
     });
   }
 
+  // If offline processing genuinely failed for every section, throw a clear actionable error
+  if (succeededCount === 0) {
+    const rootMsg =
+      lastSectionError instanceof Error
+        ? lastSectionError.message
+        : 'Local on-device simplification failed for all document sections.';
+    throw new LocalAiError(
+      `Offline simplification failed (${rootMsg}). Please retry or verify your offline model in Settings.`,
+      {
+        stage: 'simplify:all_sections_failed',
+        backend: lastBackend,
+        workerStack: lastSectionError instanceof LocalAiError ? lastSectionError.workerStack : undefined,
+      }
+    );
+  }
+
   let summary = '';
-  if (clauses.length === 1) {
-    params.onProgress?.('Writing plain-language summary locally...');
-    const sumRes = await runLocalChatCompletion({
-      statusLabel: 'Writing plain-language summary locally...',
-      maxNewTokens: 200,
-      temperature: 0.1,
-      messages: [
-        {
-          role: 'system',
-          content:
-            `Summarize what this document is and what the reader must do in 2-4 factual sentences (${langInstruction}). Preserve exact dates, names, and numbers. Never invent facts.`,
-        },
-        {
-          role: 'user',
-          content: clauses[0].simplifiedExplanation,
-        },
-      ],
-    });
-    summary = sumRes.text.trim();
-    lastBackend = sumRes.backend;
-  } else {
-    params.onProgress?.('Combining simplified sections into summary...');
-    const combinedPoints = clauses
-      .map((c, idx) => `[${idx + 1}. ${c.sectionReference}]: ${c.simplifiedExplanation.slice(0, 340)}`)
-      .join('\n');
-    const sumRes = await runLocalChatCompletion({
-      statusLabel: 'Combining simplified sections into summary...',
-      maxNewTokens: 240,
-      temperature: 0.1,
-      messages: [
-        {
-          role: 'system',
-          content:
-            `Combine these simplified section notes into one accurate 3-4 sentence overview (${langInstruction}). Keep all critical dates, fees, and conditions intact. Never invent missing details.`,
-        },
-        {
-          role: 'user',
-          content: combinedPoints,
-        },
-      ],
-    });
-    summary = sumRes.text.trim();
-    lastBackend = sumRes.backend;
+  try {
+    if (clauses.length === 1) {
+      params.onProgress?.('Writing plain-language summary locally...');
+      const sumRes = await runLocalChatCompletion({
+        statusLabel: 'Writing plain-language summary locally...',
+        maxNewTokens: 200,
+        temperature: 0.1,
+        signal: params.signal,
+        stage: 'simplify:summary_single',
+        skipReadyCheck: true,
+        messages: [
+          {
+            role: 'system',
+            content:
+              `Summarize what this document is and what the reader must do in 2-4 factual sentences (${langInstruction}). Preserve exact dates, names, and numbers. Never invent facts.`,
+          },
+          {
+            role: 'user',
+            content: clauses[0].simplifiedExplanation,
+          },
+        ],
+      });
+      summary = sumRes.text.trim();
+      lastBackend = sumRes.backend;
+    } else {
+      params.onProgress?.('Combining simplified sections into summary...');
+      const combinedPoints = clauses
+        .filter((_, idx) => !failedSections.includes(idx + 1))
+        .map((c, idx) => `[${idx + 1}. ${c.sectionReference}]: ${c.simplifiedExplanation.slice(0, 340)}`)
+        .join('\n');
+      const sumRes = await runLocalChatCompletion({
+        statusLabel: 'Combining simplified sections into summary...',
+        maxNewTokens: 240,
+        temperature: 0.1,
+        signal: params.signal,
+        stage: 'simplify:summary_combined',
+        skipReadyCheck: true,
+        messages: [
+          {
+            role: 'system',
+            content:
+              `Combine these simplified section notes into one accurate 3-4 sentence overview (${langInstruction}). Keep all critical dates, fees, and conditions intact. Never invent missing details.`,
+          },
+          {
+            role: 'user',
+            content: combinedPoints,
+          },
+        ],
+      });
+      summary = sumRes.text.trim();
+      lastBackend = sumRes.backend;
+    }
+  } catch (sumErr) {
+    if (isLocalAiAbortError(sumErr)) {
+      throw sumErr;
+    }
+    console.error(
+      '[FormWise LocalAI] Final summary step failed; preserving simplified section clauses.',
+      sumErr
+    );
+    const firstValid = clauses.find((_, idx) => !failedSections.includes(idx + 1));
+    summary = firstValid?.simplifiedExplanation || clauses[0]?.simplifiedExplanation || '';
   }
 
   return {
@@ -644,6 +1015,7 @@ export async function runLocalSimplification(params: {
     clauses,
     backend: lastBackend,
     latencyMs: Math.round(performance.now() - started),
+    failedSections: failedSections.length > 0 ? failedSections : undefined,
   };
 }
 

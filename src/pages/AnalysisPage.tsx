@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Sparkles,
@@ -27,6 +27,7 @@ import {
   extractDocumentRequirements,
 } from '../services/hybridAIService';
 import { AIStatusBadge } from '../components/ai/AIStatusBadge';
+import { isLocalAiAbortError } from '../services/localAiEngine';
 import type {
   HybridInferenceMode,
   SimplificationLevel,
@@ -67,6 +68,18 @@ export default function AnalysisPage() {
   const [showRawText, setShowRawText] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
 
+  const isMountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   const willRunLocally =
     !isOnline ||
     Boolean(preferences.preferLocalWhenConnected) ||
@@ -95,6 +108,11 @@ export default function AnalysisPage() {
       setError('This document has no extracted text yet. Run Cloud OCR on the Upload page first.');
       return;
     }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setError(null);
     setLocalProgressLabel(null);
     setRunningStep('simplifier');
@@ -114,13 +132,18 @@ export default function AnalysisPage() {
             language,
             mode: effectiveMode,
             remoteConfig,
-            onProgress: (label) => setLocalProgressLabel(label),
+            signal: controller.signal,
+            onProgress: (label) => {
+              if (isMountedRef.current) {
+                setLocalProgressLabel(label);
+              }
+            },
           });
           return { data: out, meta: out.meta };
         },
       });
 
-      if (res) {
+      if (res && isMountedRef.current) {
         const updated: WorkspaceDocument = {
           ...activeDoc,
           summary: res.data.summary,
@@ -130,12 +153,27 @@ export default function AnalysisPage() {
           lastInferenceSource: res.meta.inferenceSource,
         };
         await addOrUpdateDocument(updated);
+        if (res.data.failedSections && res.data.failedSections.length > 0 && isMountedRef.current) {
+          setError(
+            `Section(s) ${res.data.failedSections.join(', ')} could not be simplified locally on this attempt. Other sections completed successfully — click Retry to try again.`
+          );
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Simplification failed.');
+      if (isLocalAiAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      if (isMountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Simplification failed.');
+      }
     } finally {
-      setRunningStep(null);
-      setLocalProgressLabel(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setRunningStep(null);
+        setLocalProgressLabel(null);
+      }
     }
   };
 
@@ -381,19 +419,30 @@ export default function AnalysisPage() {
       )}
 
       {error && (
-        <div className="rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-xs text-[var(--status-danger-text)] flex items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5">
+        <div className="rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-xs text-[var(--status-danger-text)] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{error}</span>
           </div>
-          {!offlineModelState.verified && (
-            <Link
-              to="/settings#offline-ai"
-              className="shrink-0 underline font-semibold whitespace-nowrap"
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={Boolean(runningStep)}
+              onClick={() => void runSimplifier()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg btn-secondary text-xs font-semibold disabled:opacity-60 whitespace-nowrap"
             >
-              Open Model Manager
-            </Link>
-          )}
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+            {!offlineModelState.verified && (
+              <Link
+                to="/settings#offline-ai"
+                className="shrink-0 underline font-semibold whitespace-nowrap"
+              >
+                Open Model Manager
+              </Link>
+            )}
+          </div>
         </div>
       )}
 

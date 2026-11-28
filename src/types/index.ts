@@ -242,8 +242,8 @@ export interface OfflineModelState {
 
 export interface AppCheckState {
   initialized: boolean;
-  mode: 'debug' | 'recaptcha_enterprise' | 'unconfigured';
-  provider: 'recaptcha_enterprise' | 'none';
+  mode: 'debug' | 'recaptcha_enterprise' | 'recaptcha_v3' | 'unconfigured';
+  provider: 'debug' | 'recaptcha_enterprise' | 'recaptcha_v3' | 'none';
   debugEnabled: boolean;
   tokenPreview?: string;
   error?: string;

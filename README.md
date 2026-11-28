@@ -44,21 +44,22 @@ const model = getGenerativeModel(ai, {
 ## Firebase Setup Instructions
 
 ### 1. Project Configuration
-Provisioned config lives in `firebase-applet-config.json`. To connect your own Firebase project:
+Firebase configuration is loaded from `VITE_FIREBASE_*` environment variables (see `.env.example`). To connect your Firebase project:
 1. Create or select a project in the [Firebase Console](https://console.firebase.google.com/).
 2. Enable **Firebase AI Logic** (Gemini Developer API / `GoogleAIBackend`).
-3. Replace `firebase-applet-config.json` with your Web App config (including `firestoreDatabaseId` if using a named Firestore database).
+3. Copy `.env.example` to `.env.local` (gitignored) and populate `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, and optional `VITE_FIREBASE_FIRESTORE_DATABASE_ID` (defaults to `(default)`).
 
 ### 2. Firebase App Check (Mandatory)
-- **Local Development / Preview**: `src/firebase/appCheck.ts` sets `self.FIREBASE_APPCHECK_DEBUG_TOKEN = true` before `initializeAppCheck()`.
-  1. Open Chrome DevTools Console while running the app locally and copy the generated App Check debug token UUID.
+- **Local Development / AI Studio Preview**: `src/firebase/appCheck.ts` supports the Firebase App Check debug provider in development builds (`import.meta.env.DEV`) via `VITE_FIREBASE_APPCHECK_DEBUG_TOKEN=true` (or your locally registered debug token UUID in `.env.local`).
+  1. Open Chrome DevTools Console while running the app in development and copy the generated App Check debug token UUID.
   2. In Firebase Console → **App Check** → **Apps** → your Web app → **Manage debug tokens**, register that token.
   3. Never commit debug tokens to GitHub.
-- **Production**: Register a **reCAPTCHA v3** site key in Firebase App Check and set `VITE_FIREBASE_APPCHECK_SITE_KEY` in your deployment environment (or `recaptchaSiteKey` in `firebase-applet-config.json`).
+- **Production**: Register a **reCAPTCHA Enterprise** (default) or **reCAPTCHA v3** site key in Firebase App Check and set `VITE_FIREBASE_APPCHECK_SITE_KEY` (and optionally `VITE_FIREBASE_APPCHECK_PROVIDER=recaptcha_enterprise|recaptcha_v3`) in your deployment environment. The debug provider is strictly disabled in production builds.
 
 ### 3. Firebase Authentication
-- **Google Sign-In**: Enabled via `signInWithPopup`.
-- **Email & Password + Password Reset**: In Firebase Console → **Authentication** → **Sign-in method**, enable **Email/Password**. New email registrations automatically trigger `sendEmailVerification` so verified accounts satisfy Firestore security rules.
+- **Google Sign-In**: Enabled via `signInWithPopup` with persistent browser sessions.
+- **Email & Password + Password Reset**: In Firebase Console → **Authentication** → **Sign-in method**, enable **Email/Password** and **Google**. New email registrations automatically trigger `sendEmailVerification` so verified accounts satisfy Firestore security rules.
+- **Authorized Domains**: Add `localhost`, your AI Studio preview domain(s), and your production domain under Firebase Console → **Authentication** → **Settings** → **Authorized domains**.
 
 ### 4. Cloud Firestore & Hardened Security Rules
 - Schema blueprint: `firebase-blueprint.json`

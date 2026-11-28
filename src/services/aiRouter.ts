@@ -103,11 +103,22 @@ export function resolveAiEngineRoute(params: {
     );
   }
 
-  // Online default: use Firebase AI Logic Gemini
+  // Online hybrid routing: preserve PREFER_ON_DEVICE so Firebase AI Logic uses
+  // Chrome Gemini Nano when available and automatically falls back to cloud Gemini.
+  const effectiveMode: HybridInferenceMode =
+    params.requestedMode === 'prefer_on_device'
+      ? 'prefer_on_device'
+      : params.requestedMode === 'prefer_in_cloud'
+        ? 'prefer_in_cloud'
+        : 'only_in_cloud';
+
   return {
     engine: 'cloud_gemini',
-    effectiveMode: params.requestedMode === 'prefer_in_cloud' ? 'prefer_in_cloud' : 'only_in_cloud',
-    reason: 'Connected to internet; routing to Firebase AI Logic Gemini.',
+    effectiveMode,
+    reason:
+      effectiveMode === 'prefer_on_device'
+        ? 'Hybrid Firebase AI Logic routing: prefers Chrome Gemini Nano on-device with automatic cloud Gemini fallback.'
+        : 'Connected to internet; routing to Firebase AI Logic Gemini.',
     needsCloudConsent: true,
     canSwitchToLocalInConsent: anyLocalReady,
   };

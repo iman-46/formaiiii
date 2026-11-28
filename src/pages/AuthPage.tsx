@@ -16,7 +16,9 @@ import {
   registerWithEmail,
   loginWithEmail,
   resetUserPassword,
+  formatFirebaseAuthError,
 } from '../firebase/auth';
+import { firebaseConfigError } from '../firebase/config';
 import { BrandMark } from '../components/common/BrandMark';
 
 type AuthMode = 'login' | 'register' | 'reset';
@@ -27,7 +29,7 @@ export default function AuthPage() {
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(firebaseConfigError);
   const [notice, setNotice] = useState<string | null>(null);
   const navigate = useNavigate();
 
@@ -39,7 +41,7 @@ export default function AuthPage() {
       await signInWithGooglePopup();
       navigate('/dashboard');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setError(formatFirebaseAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -68,14 +70,7 @@ export default function AuthPage() {
       await loginWithEmail(email, password);
       navigate('/dashboard');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Authentication failed.';
-      if (msg.includes('auth/operation-not-allowed')) {
-        setError(
-          'Email/Password sign-in is not yet enabled in Firebase Console -> Authentication -> Sign-in method. Please enable it or use Google Sign-In.'
-        );
-      } else {
-        setError(msg);
-      }
+      setError(formatFirebaseAuthError(err));
     } finally {
       setLoading(false);
     }

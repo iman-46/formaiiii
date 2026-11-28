@@ -43,6 +43,7 @@ export interface SimplificationOutput {
   summary: string;
   clauses: SimplifiedClause[];
   meta: AIExecutionMeta;
+  failedSections?: number[];
 }
 
 function clampInput(text: string, maxChars: number): string {
@@ -99,6 +100,7 @@ export async function generateSummaryAndSimplification(params: {
   mode: HybridInferenceMode;
   remoteConfig: RemoteConfigSettings;
   onProgress?: (label: string) => void;
+  signal?: AbortSignal;
 }): Promise<SimplificationOutput> {
   if (shouldUseLocalTransformers(params.mode)) {
     const localOut = await runLocalSimplification({
@@ -106,10 +108,12 @@ export async function generateSummaryAndSimplification(params: {
       level: params.level,
       language: params.language,
       onProgress: params.onProgress,
+      signal: params.signal,
     });
     return {
       summary: localOut.summary,
       clauses: localOut.clauses,
+      failedSections: localOut.failedSections,
       meta: buildLocalMeta(
         params.language === 'Simple English' ? 'simplify' : 'translate',
         params.mode,

@@ -37,7 +37,9 @@ import {
   subscribeComparisons,
   saveDocumentComparison,
   setFirestoreNetworkEnabled,
+  formatFirestoreErrorForDisplay,
 } from '../firebase/firestore';
+import { firebaseConfigError } from '../firebase/config';
 import {
   createDemoAddendumRecord,
   createDemoDocumentRecord,
@@ -173,7 +175,9 @@ const LOCAL_THEME_KEY = 'formwise_theme';
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [firestoreSyncError, setFirestoreSyncError] = useState<string | null>(null);
+  const [firestoreSyncError, setFirestoreSyncError] = useState<string | null>(
+    firebaseConfigError
+  );
 
   const isOnline = useOnlineStatus();
   const [syncQueue, setSyncQueue] = useState<QueuedMutation[]>([]);
@@ -467,7 +471,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setFirestoreSyncError(null);
         } catch (err) {
           if (!isLikelyOfflineOrNetworkError(err)) {
-            setFirestoreSyncError(err instanceof Error ? err.message : 'Unable to sync profile.');
+            setFirestoreSyncError(formatFirestoreErrorForDisplay(err));
           }
         }
       } else {
@@ -493,7 +497,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       (err) => {
         if (!isLikelyOfflineOrNetworkError(err)) {
-          setFirestoreSyncError(err.message);
+          setFirestoreSyncError(formatFirestoreErrorForDisplay(err));
         }
       }
     );
@@ -523,7 +527,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       (err) => {
         if (!isLikelyOfflineOrNetworkError(err)) {
-          setFirestoreSyncError(err.message);
+          setFirestoreSyncError(formatFirestoreErrorForDisplay(err));
         }
       }
     );
@@ -537,7 +541,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       (err) => {
         if (!isLikelyOfflineOrNetworkError(err)) {
-          setFirestoreSyncError(err.message);
+          setFirestoreSyncError(formatFirestoreErrorForDisplay(err));
         }
       }
     );
@@ -551,7 +555,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       (err) => {
         if (!isLikelyOfflineOrNetworkError(err)) {
-          setFirestoreSyncError(err.message);
+          setFirestoreSyncError(formatFirestoreErrorForDisplay(err));
         }
       }
     );

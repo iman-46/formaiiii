@@ -6,8 +6,8 @@ import {
   getBoolean,
   type RemoteConfig,
 } from 'firebase/remote-config';
-import { firebaseApp } from './config';
 import './appCheck';
+import { firebaseApp, isFirebaseConfigured } from './config';
 import type { HybridInferenceMode, RemoteConfigSettings, SupportedLanguage } from '../types';
 
 /**
@@ -86,6 +86,9 @@ function parseLanguages(raw: string): SupportedLanguage[] {
 }
 
 export function readCurrentRemoteConfig(source: 'remote_config' | 'defaults' = 'defaults'): RemoteConfigSettings {
+  if (!isFirebaseConfigured) {
+    return { ...DEFAULT_REMOTE_CONFIG, source: 'defaults' };
+  }
   try {
     const rc = getRc();
     const rawModel = getString(rc, 'cloud_model_id');
@@ -115,6 +118,9 @@ export function readCurrentRemoteConfig(source: 'remote_config' | 'defaults' = '
 }
 
 export async function fetchRemoteConfigSettings(): Promise<RemoteConfigSettings> {
+  if (!isFirebaseConfigured) {
+    return { ...DEFAULT_REMOTE_CONFIG, source: 'defaults' };
+  }
   try {
     const rc = getRc();
     const activated = await fetchAndActivate(rc);

@@ -23,9 +23,13 @@ import {
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { firebaseApp, typedFirebaseConfig } from './config';
-import { auth } from './auth';
 import './appCheck';
+import {
+  firebaseApp,
+  isFirebaseConfigured,
+  typedFirebaseConfig,
+} from './config';
+import { auth } from './auth';
 import type {
   UserProfile,
   UserPreferences,
@@ -60,6 +64,7 @@ function createFirestoreInstance(): Firestore {
 export const db = createFirestoreInstance();
 
 export async function setFirestoreNetworkEnabled(online: boolean): Promise<void> {
+  if (!isFirebaseConfigured) return;
   try {
     if (online) {
       await enableNetwork(db);
@@ -123,7 +128,43 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function formatFirestoreErrorForDisplay(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  let parsedError = raw;
+  let path = '';
+  let emailVerified: boolean | null | undefined;
+  try {
+    const info = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (typeof info.error === 'string') parsedError = info.error;
+    if (typeof info.path === 'string') path = info.path;
+    emailVerified = info.authInfo?.emailVerified;
+  } catch {
+    // Non-JSON error message
+  }
+
+  const projectLabel = typedFirebaseConfig.projectId || 'your Firebase project';
+  if (/app\s*check/i.test(parsedError) || /\b403\b/.test(parsedError)) {
+    return `Firestore blocked by App Check (403 PERMISSION_DENIED). Confirm your App Check debug token or reCAPTCHA registration in project ${projectLabel}.`;
+  }
+  if (/permission-denied|insufficient permissions/i.test(parsedError)) {
+    if (emailVerified === false) {
+      return 'Firestore write denied: please verify your email address before syncing.';
+    }
+    return `Firestore permission denied${path ? ` on ${path}` : ''}. Confirm firestore.rules are published and App Check tokens are accepted in project ${projectLabel}.`;
+  }
+  if (/failed-precondition|requires an index/i.test(parsedError)) {
+    return `Firestore query requires a composite index${path ? ` for ${path}` : ''}. Check the browser console for the direct Firebase Console index creation link.`;
+  }
+  if (/not-found|database.*does not exist/i.test(parsedError)) {
+    return `Firestore database "${firestoreDatabaseId}" was not found in project ${projectLabel}. Create the Firestore database in Firebase Console.`;
+  }
+  return parsedError || 'Unable to synchronize with Cloud Firestore.';
+}
+
 export async function testConnection(): Promise<boolean> {
+  if (!isFirebaseConfigured) {
+    return false;
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return false;
   }
@@ -147,7 +188,7 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-if (typeof navigator === 'undefined' || navigator.onLine) {
+if (isFirebaseConfigured && (typeof navigator === 'undefined' || navigator.onLine)) {
   void testConnection();
 }
 

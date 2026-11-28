@@ -477,7 +477,7 @@ export default function SettingsPage() {
             </div>
           )}
           <p className="text-[11px] text-[var(--text-muted)] leading-relaxed pt-1 break-words">
-            Production uses <span className="font-mono">ReCaptchaEnterpriseProvider</span> with <span className="font-mono">VITE_FIREBASE_APPCHECK_SITE_KEY</span> (or <span className="font-mono">firebase-applet-config.json → recaptchaSiteKey</span>). Local Vite dev uses <span className="font-mono">self.FIREBASE_APPCHECK_DEBUG_TOKEN = true</span>.
+            Production uses <span className="font-mono">VITE_FIREBASE_APPCHECK_SITE_KEY</span> with <span className="font-mono">ReCaptchaEnterpriseProvider</span> (or <span className="font-mono">ReCaptchaV3Provider</span>). Development &amp; AI Studio preview use the Firebase App Check debug provider (never enabled in production builds).
           </p>
         </section>
 
